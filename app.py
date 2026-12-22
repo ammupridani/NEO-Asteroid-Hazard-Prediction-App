@@ -9,7 +9,8 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.neural_network import MLPClassifier
+import joblib
+from pathlib import Path
 from sklearn.metrics import (
     accuracy_score,
     precision_score,
@@ -109,7 +110,7 @@ if page == "Dashboard":
         try:
             st.session_state.df = pd.read_csv(uploaded_file)
             # A new dataset means previously trained models are no longer valid.
-            for key in ["model_results", "trained_models", "X_test", "y_test", "ann_metrics", "ann_model", "ann_X_test", "ann_y_test"]:
+            for key in ["model_results", "trained_models", "X_test", "y_test", "ann_metrics", "ann_model", "ann_scaler", "ann_history", "ann_X_test", "ann_y_test", "ann_training_summary"]:
                 st.session_state.pop(key, None)
             st.success("Dataset uploaded successfully!")
         except Exception as exc:
@@ -306,10 +307,10 @@ elif page == "Model Analysis":
 
 # ---------------- ANN ANALYSIS ----------------
 elif page == "ANN Analysis":
-    st.header("🧠 Artificial Neural Network Analysis")
+    st.header("🧠 TensorFlow / Keras Artificial Neural Network")
     st.write(
-        "Train a feed-forward Artificial Neural Network (ANN) using a "
-        "Multi-Layer Perceptron classifier."
+        "Train a binary-classification ANN with TensorFlow/Keras using the "
+        "five selected Near-Earth Object features."
     )
     df = st.session_state.df
 
@@ -323,24 +324,33 @@ elif page == "ANN Analysis":
         a, b, c = st.columns(3)
         a.metric("Input layer", "5 features")
         b.metric("Hidden layers", "64 → 32 neurons")
-        c.metric("Output layer", "2 classes")
-        st.caption(
-            "Activation: ReLU | Optimizer: Adam | Loss: Log loss | "
-            "Early stopping: Enabled"
-        )
-
+        c.metric("Output layer", "1 sigmoid neuron")
+        st.caption("ReLU | Adam | Binary crossentropy | Dropout | ModelCheckpoint | EarlyStopping")
         st.info(
-            "The ANN uses the same five asteroid features as the machine-learning "
-            "models. Numeric features are standardized before training."
+            "Features are standardized using a scaler fitted only on the training data. "
+            "The target is binary: hazardous (1) or non-hazardous (0)."
         )
 
-        if st.button("🧠 Train Artificial Neural Network", type="primary"):
+        dropout_rate = st.slider(
+            "Dropout rate (experiment with 0.2, 0.3 and 0.4)",
+            min_value=0.0, max_value=0.6, value=0.3, step=0.1,
+            help="Dropout randomly disables a fraction of neurons during training to help reduce overfitting."
+        )
+        epochs = st.slider("Maximum epochs", 10, 100, 40, 5)
+        batch_size = st.selectbox("Batch size", [64, 128, 256, 512], index=2)
+
+        if st.button("🧠 Train TensorFlow/Keras ANN", type="primary"):
             try:
+                import tensorflow as tf
+                from tensorflow import keras
+                from tensorflow.keras import layers
+                from sklearn.utils.class_weight import compute_class_weight
+
                 X = df[FEATURES].apply(pd.to_numeric, errors="coerce")
                 y = prepare_target(df[TARGET])
                 valid_rows = X.notna().all(axis=1) & y.notna()
-                X = X.loc[valid_rows]
-                y = y.loc[valid_rows].astype(bool)
+                X = X.loc[valid_rows].astype("float32")
+                y = y.loc[valid_rows].astype("int32")
 
                 if y.nunique() < 2:
                     st.error("The target column must contain both hazardous and non-hazardous examples.")
@@ -348,46 +358,100 @@ elif page == "ANN Analysis":
                     X_train, X_test, y_train, y_test = train_test_split(
                         X, y, test_size=0.20, random_state=42, stratify=y
                     )
-                    ann_model = Pipeline([
-                        ("scaler", StandardScaler()),
-                        ("ann", MLPClassifier(
-                            hidden_layer_sizes=(64, 32),
-                            activation="relu",
-                            solver="adam",
-                            batch_size=256,
-                            learning_rate_init=0.001,
-                            max_iter=40,
-                            early_stopping=True,
-                            validation_fraction=0.1,
-                            n_iter_no_change=5,
-                            random_state=42,
-                        )),
-                    ])
 
-                    with st.spinner("Training the ANN. This may take a little while for the full dataset..."):
-                        ann_model.fit(X_train, y_train)
-                        ann_predictions = ann_model.predict(X_test)
+                    scaler = StandardScaler()
+                    X_train_scaled = scaler.fit_transform(X_train).astype("float32")
+                    X_test_scaled = scaler.transform(X_test).astype("float32")
 
+                    class_values = np.array([0, 1])
+                    weights = compute_class_weight(
+                        class_weight="balanced", classes=class_values, y=y_train.to_numpy()
+                    )
+                    class_weight = {int(label): float(weight) for label, weight in zip(class_values, weights)}
+
+                    tf.keras.utils.set_random_seed(42)
+                    model = keras.Sequential([
+                        keras.Input(shape=(len(FEATURES),), name="asteroid_features"),
+                        layers.Dense(64, activation="relu", name="hidden_64"),
+                        layers.Dropout(dropout_rate, name="dropout_1"),
+                        layers.Dense(32, activation="relu", name="hidden_32"),
+                        layers.Dropout(dropout_rate, name="dropout_2"),
+                        layers.Dense(1, activation="sigmoid", name="hazard_probability"),
+                    ], name="NEO_Hazard_ANN")
+
+                    model.compile(
+                        optimizer=keras.optimizers.Adam(learning_rate=0.001),
+                        loss="binary_crossentropy",
+                        metrics=[keras.metrics.BinaryAccuracy(name="accuracy"),
+                                 keras.metrics.Precision(name="precision"),
+                                 keras.metrics.Recall(name="recall")],
+                    )
+
+                    model_path = Path("ann_model.keras")
+                    callbacks = [
+                        keras.callbacks.ModelCheckpoint(
+                            filepath=str(model_path), monitor="val_loss",
+                            save_best_only=True, mode="min", verbose=0,
+                        ),
+                        keras.callbacks.EarlyStopping(
+                            monitor="val_loss", patience=7,
+                            restore_best_weights=True, mode="min", verbose=1,
+                        ),
+                    ]
+
+                    progress_text = st.empty()
+                    progress_text.info("Training TensorFlow/Keras ANN. Please wait...")
+                    history = model.fit(
+                        X_train_scaled, y_train.to_numpy(),
+                        validation_split=0.15,
+                        epochs=epochs,
+                        batch_size=batch_size,
+                        callbacks=callbacks,
+                        class_weight=class_weight,
+                        verbose=0,
+                    )
+
+                    # Load the best checkpoint, then save the final best model and scaler.
+                    best_model = keras.models.load_model(model_path)
+                    best_model.save(model_path)
+                    joblib.dump(scaler, "scaler.pkl")
+
+                    probabilities = best_model.predict(X_test_scaled, verbose=0).ravel()
+                    predictions = (probabilities >= 0.5).astype("int32")
+                    y_test_array = y_test.to_numpy().astype("int32")
                     ann_result = {
-                        "Model": "Artificial Neural Network",
-                        "Accuracy": accuracy_score(y_test, ann_predictions),
-                        "Precision": precision_score(y_test, ann_predictions, zero_division=0),
-                        "Recall": recall_score(y_test, ann_predictions, zero_division=0),
-                        "F1 Score": f1_score(y_test, ann_predictions, zero_division=0),
+                        "Accuracy": accuracy_score(y_test_array, predictions),
+                        "Precision": precision_score(y_test_array, predictions, zero_division=0),
+                        "Recall": recall_score(y_test_array, predictions, zero_division=0),
+                        "F1 Score": f1_score(y_test_array, predictions, zero_division=0),
                     }
-                    st.session_state["ann_model"] = ann_model
+
+                    st.session_state["ann_model"] = best_model
+                    st.session_state["ann_scaler"] = scaler
                     st.session_state["ann_metrics"] = ann_result
-                    st.session_state["ann_X_test"] = X_test
-                    st.session_state["ann_y_test"] = y_test
-                    if "trained_models" not in st.session_state:
-                        st.session_state["trained_models"] = {}
-                    st.session_state["trained_models"]["Artificial Neural Network"] = ann_model
-                    st.success("Artificial Neural Network trained successfully!")
+                    st.session_state["ann_history"] = pd.DataFrame(history.history)
+                    st.session_state["ann_X_test"] = X_test_scaled
+                    st.session_state["ann_y_test"] = y_test_array
+                    st.session_state["ann_training_summary"] = {
+                        "epochs_completed": len(history.history["loss"]),
+                        "dropout_rate": dropout_rate,
+                        "batch_size": batch_size,
+                        "class_weight": class_weight,
+                    }
+                    st.session_state.setdefault("trained_models", {})["ANN (TensorFlow/Keras)"] = "keras_ann"
+                    progress_text.success("TensorFlow/Keras ANN trained successfully. Best model and scaler saved!")
+
+            except ModuleNotFoundError as exc:
+                st.error(
+                    "TensorFlow is not installed in this Python environment. "
+                    "Run: python -m pip install -r requirements.txt, then restart Streamlit. "
+                    f"Details: {exc}"
+                )
             except Exception as exc:
                 st.error(f"ANN training failed: {exc}")
 
         if "ann_metrics" in st.session_state:
-            st.subheader("📊 ANN Performance")
+            st.subheader("📊 ANN Test Performance")
             result = st.session_state["ann_metrics"]
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Accuracy", f"{result['Accuracy']:.4f}")
@@ -395,34 +459,46 @@ elif page == "ANN Analysis":
             m3.metric("Recall", f"{result['Recall']:.4f}")
             m4.metric("F1 Score", f"{result['F1 Score']:.4f}")
 
+            st.subheader("Training and Validation Curves")
+            history_df = st.session_state["ann_history"]
+            loss_cols = [col for col in ["loss", "val_loss"] if col in history_df.columns]
+            metric_cols = [col for col in ["accuracy", "val_accuracy"] if col in history_df.columns]
+            if loss_cols:
+                st.write("Loss")
+                st.line_chart(history_df[loss_cols])
+            if metric_cols:
+                st.write("Accuracy")
+                st.line_chart(history_df[metric_cols])
+
             st.subheader("ANN Confusion Matrix")
-            ann_pred = st.session_state["ann_model"].predict(st.session_state["ann_X_test"])
-            ann_cm = confusion_matrix(st.session_state["ann_y_test"], ann_pred)
+            ann_cm = confusion_matrix(st.session_state["ann_y_test"],
+                                      (st.session_state["ann_model"].predict(
+                                          st.session_state["ann_X_test"], verbose=0
+                                      ).ravel() >= 0.5).astype("int32"))
             st.dataframe(
                 pd.DataFrame(
                     ann_cm,
                     index=["Actual: Not Hazardous", "Actual: Hazardous"],
                     columns=["Predicted: Not Hazardous", "Predicted: Hazardous"],
-                ),
-                use_container_width=True,
+                ), use_container_width=True,
             )
-            fitted_ann = st.session_state["ann_model"].named_steps["ann"]
-            st.write(f"Training iterations completed: **{fitted_ann.n_iter_}**")
+            summary = st.session_state["ann_training_summary"]
+            st.write(f"Epochs completed: **{summary['epochs_completed']}**")
+            st.write(f"Dropout rate: **{summary['dropout_rate']:.1f}** | Batch size: **{summary['batch_size']}**")
+            st.write("Saved files: `ann_model.keras` and `scaler.pkl`")
             st.caption(
-                "Metrics are calculated on a held-out test set. This is an educational "
-                "classification model, not an official asteroid warning system."
+                "Metrics are calculated on a held-out test set. This educational model is "
+                "not an official asteroid monitoring or warning system."
             )
 
 # ---------------- PREDICTION ----------------
 elif page == "Prediction":
     st.header("🔮 Asteroid Hazard Prediction")
-    if "trained_models" not in st.session_state:
-        st.info("Upload the dataset and train the models in Model Analysis first.")
+    if "trained_models" not in st.session_state or not st.session_state["trained_models"]:
+        st.info("Upload the dataset and train at least one model in Model Analysis or ANN Analysis first.")
     else:
-        model_name = st.selectbox(
-            "Choose a trained model",
-            list(st.session_state["trained_models"].keys()),
-        )
+        model_options = list(st.session_state["trained_models"].keys())
+        model_name = st.selectbox("Choose a trained model", model_options)
         st.write("Enter the asteroid characteristics:")
         with st.form("asteroid_prediction_form"):
             values = {}
@@ -434,20 +510,28 @@ elif page == "Prediction":
                 "absolute_magnitude": "Absolute magnitude",
             }
             for feature in FEATURES:
-                values[feature] = st.number_input(
-                    labels[feature],
-                    value=0.0,
-                    format="%.6f",
-                )
+                values[feature] = st.number_input(labels[feature], value=0.0, format="%.6f")
             submitted = st.form_submit_button("Predict Hazard")
 
         if submitted:
             input_df = pd.DataFrame([values], columns=FEATURES)
-            prediction = st.session_state["trained_models"][model_name].predict(input_df)[0]
-            if bool(prediction):
-                st.error("Prediction: Potentially Hazardous")
+            if model_name == "ANN (TensorFlow/Keras)":
+                if "ann_model" not in st.session_state or "ann_scaler" not in st.session_state:
+                    st.warning("Train the TensorFlow/Keras ANN in ANN Analysis during this app session first.")
+                else:
+                    scaled_input = st.session_state["ann_scaler"].transform(input_df).astype("float32")
+                    probability = float(st.session_state["ann_model"].predict(scaled_input, verbose=0)[0][0])
+                    st.metric("Predicted hazardous probability", f"{probability:.2%}")
+                    if probability >= 0.5:
+                        st.error("Prediction: Potentially Hazardous")
+                    else:
+                        st.success("Prediction: Not Classified as Hazardous")
             else:
-                st.success("Prediction: Not Classified as Hazardous")
+                prediction = st.session_state["trained_models"][model_name].predict(input_df)[0]
+                if bool(prediction):
+                    st.error("Prediction: Potentially Hazardous")
+                else:
+                    st.success("Prediction: Not Classified as Hazardous")
 
         st.caption(
             "Educational model output only. This application is not an official "
@@ -468,7 +552,7 @@ elif page == "About":
         - Python and Streamlit
         - Pandas and NumPy
         - Plotly
-        - Scikit-learn (Logistic Regression, Decision Tree, Random Forest, and MLP-based ANN)
+        - Scikit-learn, TensorFlow and Keras (Logistic Regression, Decision Tree, Random Forest and ANN)
 
         **Project Goal**
 

@@ -1,7 +1,7 @@
 streamlit
 pandas
-numpy
-matplotlib
-seaborn
+numpy<2.1
 plotly
 scikit-learn
+joblib
+tensorflow==2.18.0
